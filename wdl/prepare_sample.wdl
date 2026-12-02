@@ -2,6 +2,7 @@ version 1.0
 
 # PrepareSample (work in progress): BAM -> barcodes -> cell-type labels.
 # Sample validity (valid-files list) is checked BEFORE the run, when building the sample table.
+# Every task logs memory use every 30 s (mem_used_mb.txt) and prints its peak, to size memory by input size.
 # Notebook equivalents: ExtractBarcodes = Cell 4; MakeLabels = Cell 5;
 # SubsetAndUnalign = Cells 6-7; Align = Cell 9 (STAR) and Cell 11 (checks).
 
@@ -14,6 +15,13 @@ task ExtractBarcodes {
 
   command <<<
     set -euo pipefail
+    # memory logging: used MB every 30 s -> mem_used_mb.txt
+    ( while true; do
+        echo "$(date +%T) $(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print int((t-a)/1024)}' /proc/meminfo)" >> mem_used_mb.txt
+        sleep 30
+      done ) &
+    MON=$!
+    trap 'kill $MON 2>/dev/null || true' EXIT
     samtools view ~{bam} \
       | grep -o 'CB:Z:[^[:space:]]*' \
       | sed 's/^CB:Z://' \
@@ -21,10 +29,13 @@ task ExtractBarcodes {
       | LC_ALL=C sort > ~{sample_id}_bam_CBs.txt
     # awk keeps only distinct barcodes as it streams, so memory scales with the number of
     # barcodes (thousands), not reads; 'sort -u' on every read ran out of memory on large BAMs.
+    echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
+    echo "input size (GB): ~{size(bam, "GB")}"
   >>>
 
   output {
     File barcodes = "~{sample_id}_bam_CBs.txt"
+    File mem_log = "mem_used_mb.txt"
   }
 
   runtime {
@@ -48,6 +59,13 @@ task MakeLabels {
 
   command <<<
     set -euo pipefail
+    # memory logging: used MB every 30 s -> mem_used_mb.txt
+    ( while true; do
+        echo "$(date +%T) $(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print int((t-a)/1024)}' /proc/meminfo)" >> mem_used_mb.txt
+        sleep 30
+      done ) &
+    MON=$!
+    trap 'kill $MON 2>/dev/null || true' EXIT
     python3 ~{script} \
       --bam_cbs ~{bam_cbs} \
       --annotation ~{annotation} \
@@ -56,12 +74,14 @@ task MakeLabels {
       --out_labels ~{sample_id}_labels.tsv \
       --out_barcodes ~{sample_id}_labeled_barcodes.txt \
       --out_batch ~{sample_id}_batch.txt
+    echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
   >>>
 
   output {
     File labels = "~{sample_id}_labels.tsv"
     File labeled_barcodes = "~{sample_id}_labeled_barcodes.txt"
     File batch = "~{sample_id}_batch.txt"
+    File mem_log = "mem_used_mb.txt"
   }
 
   runtime {
@@ -78,14 +98,24 @@ task SubsetAndUnalign {
     File bam
     File labeled_barcodes
     String sample_id
+    Int mem_base_gb = 8         # memory = mem_base_gb + mem_per_gb x BAM size (GB); guesses, tune from mem logs
+    Float mem_per_gb = 0.5
   }
 
   # Rough disk estimate from the notebook run: 2.4 GB BAM -> 17 GB FASTQ -> intermediate BAMs.
   # 12x input + 20 GB is a guess for larger BAMs; adjust after measuring.
   Int disk_gb = ceil(size(bam, "GB") * 12) + 20
+  Int memory_gb = ceil(mem_base_gb + mem_per_gb * size(bam, "GB"))
 
   command <<<
     set -euo pipefail
+    # memory logging: used MB every 30 s -> mem_used_mb.txt
+    ( while true; do
+        echo "$(date +%T) $(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print int((t-a)/1024)}' /proc/meminfo)" >> mem_used_mb.txt
+        sleep 30
+      done ) &
+    MON=$!
+    trap 'kill $MON 2>/dev/null || true' EXIT
 
     # keep only reads from labeled barcodes (notebook Cell 6)
     samtools view -@ 4 -b -D CB:~{labeled_barcodes} ~{bam} -o labeled.bam
@@ -104,17 +134,21 @@ task SubsetAndUnalign {
       echo "ERROR: unaligned read count ($n_unal) != primary read count ($n_prim)" >&2
       exit 1
     fi
+    echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
+    echo "input size (GB): ~{size(bam, "GB")}"
+    echo "allocated memory (GB): ~{memory_gb}"
   >>>
 
   output {
     File unaligned_bam = "~{sample_id}_labeled_unaligned.bam"
     File counts = "~{sample_id}_subset_counts.txt"
+    File mem_log = "mem_used_mb.txt"
   }
 
   runtime {
     docker: "quay.io/biocontainers/samtools:1.17--h00cdaf9_0"
     cpu: 4
-    memory: "8 GB"
+    memory: "~{memory_gb} GB"
     disks: "local-disk ~{disk_gb} HDD"
     maxRetries: 1
   }
@@ -127,15 +161,25 @@ task Align {
     String sample_id
     String tools_image         # e.g. <dockerhub-user>/te-pipeline:0.1.0
     Int threads = 12
+    Int mem_base_gb = 40        # STAR genome index needs ~30 GB regardless of input
+    Float mem_per_gb = 1.0      # extra memory per GB of unaligned BAM (guess; tune from mem logs)
     Int expected_contigs = 25  # primary-only index; stops the run if the wrong index is supplied
   }
 
   # Peak = tar + unpacked index (the tar is deleted after unpacking) + unaligned BAM + STAR sort scratch (>=24 GB).
   # Rough estimate from the notebook run, not measured on larger BAMs.
   Int disk_gb = ceil(size(star_index_tar, "GB") * 2 + size(unaligned_bam, "GB") * 6) + 40
+  Int memory_gb = ceil(mem_base_gb + mem_per_gb * size(unaligned_bam, "GB"))
 
   command <<<
     set -euo pipefail
+    # memory logging: used MB every 30 s -> mem_used_mb.txt
+    ( while true; do
+        echo "$(date +%T) $(awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{print int((t-a)/1024)}' /proc/meminfo)" >> mem_used_mb.txt
+        sleep 30
+      done ) &
+    MON=$!
+    trap 'kill $MON 2>/dev/null || true' EXIT
 
     mkdir -p index
     tar -xf ~{star_index_tar} -C index
@@ -162,17 +206,21 @@ task Align {
       exit 1
     fi
     grep -E "Number of input reads|Uniquely mapped reads %|% of reads mapped to multiple loci|% of reads mapped to too many loci" ~{sample_id}_labeled_Log.final.out
+    echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
+    echo "input size (GB): ~{size(unaligned_bam, "GB")}"
+    echo "allocated memory (GB): ~{memory_gb}"
   >>>
 
   output {
     File aligned_bam = "~{sample_id}_labeled_Aligned.sortedByCoord.out.bam"
     File star_log = "~{sample_id}_labeled_Log.final.out"
+    File mem_log = "mem_used_mb.txt"
   }
 
   runtime {
     docker: tools_image
     cpu: threads
-    memory: "40 GB"
+    memory: "~{memory_gb} GB"
     disks: "local-disk ~{disk_gb} HDD"
     maxRetries: 1
   }
@@ -223,5 +271,6 @@ workflow PrepareSample {
     File subset_counts = SubsetAndUnalign.counts
     File aligned_bam = Align.aligned_bam
     File star_log = Align.star_log
+    Array[File] mem_logs = [ExtractBarcodes.mem_log, MakeLabels.mem_log, SubsetAndUnalign.mem_log, Align.mem_log]
   }
 }
