@@ -9,6 +9,7 @@ task ExtractBarcodes {
   input {
     File bam
     String sample_id
+    String tools_image
   }
 
   command <<<
@@ -16,7 +17,10 @@ task ExtractBarcodes {
     samtools view ~{bam} \
       | grep -o 'CB:Z:[^[:space:]]*' \
       | sed 's/^CB:Z://' \
-      | sort -u > ~{sample_id}_bam_CBs.txt
+      | awk '!seen[$0]++' \
+      | LC_ALL=C sort > ~{sample_id}_bam_CBs.txt
+    # awk keeps only distinct barcodes as it streams, so memory scales with the number of
+    # barcodes (thousands), not reads; 'sort -u' on every read ran out of memory on large BAMs.
   >>>
 
   output {
@@ -24,7 +28,7 @@ task ExtractBarcodes {
   }
 
   runtime {
-    docker: "quay.io/biocontainers/samtools:1.17--h00cdaf9_0"
+    docker: tools_image
     cpu: 2
     memory: "4 GB"
     disks: "local-disk 50 HDD"
@@ -39,6 +43,7 @@ task MakeLabels {
     File annotation        # cell_annotations.tsv
     String sample_id
     String tools_image
+    Float min_frac = 0.5   # min fraction of BAM barcodes that must get a label; set in Terra if needed
   }
 
   command <<<
@@ -47,6 +52,7 @@ task MakeLabels {
       --bam_cbs ~{bam_cbs} \
       --annotation ~{annotation} \
       --sample_id ~{sample_id} \
+      --min_frac ~{min_frac} \
       --out_labels ~{sample_id}_labels.tsv \
       --out_barcodes ~{sample_id}_labeled_barcodes.txt \
       --out_batch ~{sample_id}_batch.txt
@@ -182,7 +188,7 @@ workflow PrepareSample {
     String tools_image
   }
 
-  call ExtractBarcodes { input: bam = bam, sample_id = sample_id }
+  call ExtractBarcodes { input: bam = bam, sample_id = sample_id, tools_image = tools_image }
 
   call MakeLabels {
     input:
