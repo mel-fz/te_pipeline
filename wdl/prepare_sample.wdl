@@ -13,6 +13,8 @@ task ExtractBarcodes {
     String tools_image
   }
 
+  Int disk_gb = ceil(size(bam, "GB") * 1.2) + 20
+
   command <<<
     set -euo pipefail
     # memory logging: used MB every 30 s -> mem_used_mb.txt
@@ -22,7 +24,7 @@ task ExtractBarcodes {
       done ) &
     MON=$!
     trap 'kill $MON 2>/dev/null || true' EXIT
-    samtools view ~{bam} \
+    samtools view -@ 3 ~{bam} \
       | grep -o 'CB:Z:[^[:space:]]*' \
       | sed 's/^CB:Z://' \
       | awk '!seen[$0]++' \
@@ -30,7 +32,7 @@ task ExtractBarcodes {
     # awk keeps only distinct barcodes as it streams, so memory scales with the number of
     # barcodes (thousands), not reads; 'sort -u' on every read ran out of memory on large BAMs.
     echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
-    echo "input size (GB): ~{size(bam, "GB")}"
+    echo "input size (GB): $(ls -lL ~{bam} | awk '{printf "%.2f", $5/1e9}')"
   >>>
 
   output {
@@ -40,9 +42,9 @@ task ExtractBarcodes {
 
   runtime {
     docker: tools_image
-    cpu: 2
+    cpu: 4
     memory: "4 GB"
-    disks: "local-disk 50 HDD"
+    disks: "local-disk ~{disk_gb} SSD"
     maxRetries: 1
   }
 }
@@ -118,16 +120,16 @@ task SubsetAndUnalign {
     trap 'kill $MON 2>/dev/null || true' EXIT
 
     # keep only reads from labeled barcodes (notebook Cell 6)
-    samtools view -@ 4 -b -D CB:~{labeled_barcodes} ~{bam} -o labeled.bam
+    samtools view -@ 8 -b -D CB:~{labeled_barcodes} ~{bam} -o labeled.bam
 
     # BAM -> FASTQ -> unaligned BAM, keeping CB and UM tags (notebook Cell 7)
-    samtools fastq -@ 4 -T CB,UM -0 labeled.fastq labeled.bam
+    samtools fastq -@ 8 -T CB,UM -0 labeled.fastq labeled.bam
     samtools import -0 labeled.fastq -T 'CB,UM' -o ~{sample_id}_labeled_unaligned.bam
     rm labeled.fastq
 
     # sanity check: unaligned reads must equal primary reads in the subset BAM
-    n_unal=$(samtools view -@ 4 -c ~{sample_id}_labeled_unaligned.bam)
-    n_prim=$(samtools view -@ 4 -c -F 0x900 labeled.bam)
+    n_unal=$(samtools view -@ 8 -c ~{sample_id}_labeled_unaligned.bam)
+    n_prim=$(samtools view -@ 8 -c -F 0x900 labeled.bam)
     echo -e "unaligned_reads\t${n_unal}\nprimary_reads_in_subset\t${n_prim}" > ~{sample_id}_subset_counts.txt
     cat ~{sample_id}_subset_counts.txt
     if [ "$n_unal" != "$n_prim" ]; then
@@ -135,8 +137,8 @@ task SubsetAndUnalign {
       exit 1
     fi
     echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
-    echo "input size (GB): ~{size(bam, "GB")}"
-    echo "allocated memory (GB): ~{memory_gb}"
+    echo "input size (GB): $(ls -lL ~{bam} | awk '{printf "%.2f", $5/1e9}')"
+    echo "machine memory (GB): $(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)"
   >>>
 
   output {
@@ -147,9 +149,9 @@ task SubsetAndUnalign {
 
   runtime {
     docker: "quay.io/biocontainers/samtools:1.17--h00cdaf9_0"
-    cpu: 4
+    cpu: 8
     memory: "~{memory_gb} GB"
-    disks: "local-disk ~{disk_gb} HDD"
+    disks: "local-disk ~{disk_gb} SSD"
     maxRetries: 1
   }
 }
@@ -160,7 +162,7 @@ task Align {
     File star_index_tar        # tar of the primary-contig STAR index (folder star_index_primary)
     String sample_id
     String tools_image         # e.g. <dockerhub-user>/te-pipeline:0.1.0
-    Int threads = 12
+    Int threads = 16
     Int mem_base_gb = 40        # STAR genome index needs ~30 GB regardless of input
     Float mem_per_gb = 1.0      # extra memory per GB of unaligned BAM (guess; tune from mem logs)
     Int expected_contigs = 25  # primary-only index; stops the run if the wrong index is supplied
@@ -194,8 +196,15 @@ task Align {
       --outFilterMultimapNmax 500 --outFilterMultimapScoreRange 5 \
       --limitOutSJcollapsed 5000000 \
       --outSAMattributes NH HI AS nM NM MD --outSAMunmapped Within \
-      --outSAMtype BAM SortedByCoordinate \
+      --outSAMtype BAM Unsorted \
       --outFileNamePrefix ~{sample_id}_labeled_
+
+    # Sort with samtools instead of STAR: STAR sorts in memory and was killed at
+    # "started sorting BAM" on a 10 GB sample; samtools sort spills to disk with a fixed memory cap.
+    samtools sort -@ ~{threads} -m 1G -T sort_tmp \
+      -o ~{sample_id}_labeled_Aligned.sortedByCoord.out.bam \
+      ~{sample_id}_labeled_Aligned.out.bam
+    rm ~{sample_id}_labeled_Aligned.out.bam
 
     # checks (notebook Cell 11)
     test -s ~{sample_id}_labeled_Log.final.out
@@ -207,8 +216,8 @@ task Align {
     fi
     grep -E "Number of input reads|Uniquely mapped reads %|% of reads mapped to multiple loci|% of reads mapped to too many loci" ~{sample_id}_labeled_Log.final.out
     echo "peak memory used (MB): $(sort -k2 -n mem_used_mb.txt | tail -1 | cut -d' ' -f2)"
-    echo "input size (GB): ~{size(unaligned_bam, "GB")}"
-    echo "allocated memory (GB): ~{memory_gb}"
+    echo "input size (GB): $(ls -lL ~{unaligned_bam} | awk '{printf "%.2f", $5/1e9}')"
+    echo "machine memory (GB): $(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo)"
   >>>
 
   output {
@@ -221,7 +230,7 @@ task Align {
     docker: tools_image
     cpu: threads
     memory: "~{memory_gb} GB"
-    disks: "local-disk ~{disk_gb} HDD"
+    disks: "local-disk ~{disk_gb} SSD"
     maxRetries: 1
   }
 }
